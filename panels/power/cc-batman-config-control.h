@@ -2,7 +2,7 @@
  * Copyright (C) 2024 Erik Inkinen <erik.inkinen@erikinkinen.fi>
  * Copyright (C) 2026 Bardia Moshiri <fakeshell@bardia.tech>
  *
- * SPDX-License-Identifier: GPL-2.0-only
+ * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #pragma once

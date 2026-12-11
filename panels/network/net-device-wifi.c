@@ -44,6 +44,7 @@
 #include "cc-wifi-connection-row.h"
 
 #define PERIODIC_WIFI_SCAN_TIMEOUT 15
+#define IS_FURIOS 1
 
 static void nm_device_wifi_refresh_ui (NetDeviceWifi *self);
 static void show_wifi_list (NetDeviceWifi *self);
@@ -408,6 +409,78 @@ connect_hidden (NetDeviceWifi *self)
     cc_network_panel_connect_to_hidden_network (GTK_WIDGET (native), self->client);
 }
 
+#if IS_FURIOS
+static void
+connection_committed_cb (GObject *source_object, GAsyncResult *res, gpointer user_data)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!nm_remote_connection_commit_changes_finish (NM_REMOTE_CONNECTION (source_object), res, &error) &&
+        !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_warning ("Failed to save connection: %s", error->message);
+}
+
+static void
+new_connection_state_changed_cb (NMActiveConnection *active_connection,
+                                 guint state,
+                                 guint reason,
+                                 gpointer user_data)
+{
+    g_autoptr(NMRemoteConnection) connection = g_object_ref (NM_REMOTE_CONNECTION (user_data));
+
+    if (state != NM_ACTIVE_CONNECTION_STATE_ACTIVATED && state != NM_ACTIVE_CONNECTION_STATE_DEACTIVATED)
+        return;
+
+    g_signal_handlers_disconnect_by_func (active_connection, new_connection_state_changed_cb, user_data);
+
+    /* The profile was created with persist=volatile, so NetworkManager
+     * removes it by itself when the activation never completed (for example
+     * because the user canceled the password prompt). Only a successful
+     * activation is worth keeping, so write the profile to disk then. */
+    if (state == NM_ACTIVE_CONNECTION_STATE_ACTIVATED) {
+        g_debug ("Activation of new connection '%s' succeeded, saving it",
+                 nm_connection_get_id (NM_CONNECTION (connection)));
+        nm_remote_connection_commit_changes_async (connection, TRUE, NULL, connection_committed_cb, NULL);
+    }
+}
+
+static void
+connection_add_activate2_cb (GObject *source_object, GAsyncResult *res, gpointer user_data)
+{
+    g_autoptr(NMActiveConnection) conn = NULL;
+    NMRemoteConnection *connection;
+    g_autoptr(GError) error = NULL;
+
+    // conn is the attempt of activation not the actual connection
+    conn = nm_client_add_and_activate_connection2_finish (NM_CLIENT (source_object), res, NULL, &error);
+    if (!conn) {
+        if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            nm_device_wifi_refresh_ui (user_data);
+            /* failed to activate */
+            g_warning ("Failed to add and activate connection '%d': %s", error->code, error->message);
+        }
+        return;
+    }
+
+    connection = nm_active_connection_get_connection (conn);
+    if (!connection)
+        return;
+
+    switch (nm_active_connection_get_state (conn)) {
+    case NM_ACTIVE_CONNECTION_STATE_ACTIVATED:
+        /* The activation finished before this callback ran: keep the profile. */
+        nm_remote_connection_commit_changes_async (connection, TRUE, NULL, connection_committed_cb, NULL);
+        break;
+    case NM_ACTIVE_CONNECTION_STATE_DEACTIVATED:
+        /* Never activated; NetworkManager already dropped the volatile profile. */
+        break;
+    default:
+        g_signal_connect_data (conn, "state-changed", G_CALLBACK (new_connection_state_changed_cb),
+                               g_object_ref (connection), (GClosureNotify) g_object_unref, 0);
+        break;
+    }
+}
+#else
 static void
 connection_add_activate_cb (GObject *source_object, GAsyncResult *res, gpointer user_data)
 {
@@ -424,6 +497,7 @@ connection_add_activate_cb (GObject *source_object, GAsyncResult *res, gpointer 
         return;
     }
 }
+#endif
 
 static void
 connection_activate_cb (GObject *source_object, GAsyncResult *res, gpointer user_data)
@@ -479,6 +553,9 @@ wireless_try_to_connect (NetDeviceWifi *self, GBytes *ssid, const gchar *ap_obje
         g_autoptr(GPermission) permission = NULL;
         gboolean allowed_to_share = FALSE;
         g_autoptr(NMConnection) partial = NULL;
+#if IS_FURIOS
+        g_autoptr(GVariantBuilder) options = NULL;
+#endif
 
         permission =
             polkit_permission_new_sync ("org.freedesktop.NetworkManager.settings.modify.system", NULL, NULL, NULL);
@@ -495,8 +572,21 @@ wireless_try_to_connect (NetDeviceWifi *self, GBytes *ssid, const gchar *ap_obje
         }
 
         g_debug ("no existing connection found for %s, creating and activating one", ssid_target);
+#if IS_FURIOS
+        /* Let NetworkManager keep the profile in memory only. It is written to
+         * disk once the activation has completed, so a cancelled activation
+         * (for example the user dismissing the password prompt) leaves no
+         * profile behind. */
+        options = g_variant_builder_new (G_VARIANT_TYPE_VARDICT);
+        g_variant_builder_add (options, "{sv}", "persist", g_variant_new_string ("volatile"));
+
+        nm_client_add_and_activate_connection2 (self->client, partial, self->device, ap_object_path,
+                                                g_variant_builder_end (options), self->cancellable,
+                                                connection_add_activate2_cb, self);
+#else
         nm_client_add_and_activate_connection_async (self->client, partial, self->device, ap_object_path,
                                                      self->cancellable, connection_add_activate_cb, self);
+#endif
     } else {
         g_autoptr(GVariantBuilder) builder = NULL;
         GVariant *parameters;
